@@ -2063,9 +2063,25 @@ static void suspend_discovery(struct btd_adapter *adapter)
 				suspend_discovery_complete, adapter, NULL);
 }
 
-static void resume_discovery(struct btd_adapter *adapter)
+static void force_stop_discovery_complete(uint8_t status, uint16_t length,
+					const void *param, void *user_data)
 {
-	DBG("");
+	struct btd_adapter *adapter = user_data;
+
+	DBG("status 0x%02x", status);
+
+	if (status == MGMT_STATUS_SUCCESS) {
+		adapter->discovery_type = 0x00;
+		adapter->discovery_enable = 0x00;
+	}
+
+	/* After stopping, trigger immediate restart */
+	trigger_start_discovery(adapter, 0);
+}
+
+static void resume_discovery(struct btd_adapter *adapter, uint8_t bonding_status)
+{
+	DBG("bonding_status 0x%02x", bonding_status);
 
 	adapter->discovery_suspended = false;
 
@@ -2077,8 +2093,37 @@ static void resume_discovery(struct btd_adapter *adapter)
 		return;
 
 	/*
-	 * Treat a suspended discovery session the same as extra long
-	 * idle time for a normal discovery. So just trigger the default
+	 * If bonding/pairing failed or timed out while discovery was
+	 * suspended, the controller may be in a bad state where it stops
+	 * sending scan results. Aggressively recover by forcing a full
+	 * stop/restart cycle of discovery instead of just resuming.
+	 */
+	if (bonding_status != MGMT_STATUS_SUCCESS &&
+	    bonding_status != MGMT_STATUS_ALREADY_PAIRED) {
+		struct mgmt_cp_stop_discovery cp;
+
+		btd_error(adapter->dev_id,
+			  "Bonding failed (status 0x%02x) while discovery was suspended. "
+			  "Forcing discovery stop/restart to recover controller state.",
+			  bonding_status);
+
+		/* Force a stop/restart cycle to reset controller state */
+		if (adapter->discovery_enable != 0x00) {
+			cp.type = adapter->discovery_type;
+			mgmt_send(adapter->mgmt, MGMT_OP_STOP_DISCOVERY,
+				  adapter->dev_id, sizeof(cp), &cp,
+				  force_stop_discovery_complete, adapter, NULL);
+			return;
+		}
+
+		/* If discovery was already stopped, just restart immediately */
+		trigger_start_discovery(adapter, 0);
+		return;
+	}
+
+	/*
+	 * Normal case: Treat a suspended discovery session the same as extra
+	 * long idle time for a normal discovery. So just trigger the default
 	 * restart procedure.
 	 */
 	trigger_start_discovery(adapter, IDLE_DISCOV_TIMEOUT);
@@ -8460,7 +8505,7 @@ static void bonding_complete(struct btd_adapter *adapter,
 	if (device != NULL)
 		device_bonding_complete(device, addr_type, status);
 
-	resume_discovery(adapter);
+	resume_discovery(adapter, status);
 
 	check_oob_bonding_complete(adapter, bdaddr, status);
 }
